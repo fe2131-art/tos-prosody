@@ -1,0 +1,118 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Prosody 13.0 is a lightweight XMPP chat server, packaged
+    # unmodified from the official Docker Hub image
+    # prosodyim/prosody:13.0 (version-pinned for amd64 and arm64,
+    # verified from the Docker Hub API), not latest. Licence: MIT
+    # (upstream COPYING bundled verbatim as
+    # upstream-LICENSE.txt). The Prosody name belongs to its
+    # upstream developers and is not used to endorse this
+    # package; this app is not affiliated with or endorsed by
+    # the Prosody developers.
+    # The image's own entrypoint is replaced on purpose: it
+    # remaps the prosody user with usermod (needs root) and
+    # fails when the data folder is owned by root, while this
+    # package runs as the unprivileged user 1000:1000. This
+    # script runs as uid 1000 from the start, generates the
+    # admin password and the self-signed TLS certificate on
+    # first start, registers the admin account, then starts
+    # Prosody in the foreground.
+    # The script is written to need no compose interpolation:
+    # it uses no bare $VARIABLE or ${VARIABLE} references
+    # (compose would rewrite those from the host environment),
+    # only $(...) command substitution and fixed paths, and the
+    # environment values below are literals for the same
+    # reason (see research/terramaster-apps-552.md).
+    image: prosodyim/prosody:13.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # The app data folder is mounted as /var/lib/prosody: all
+    # accounts, messages and the generated admin credentials
+    # file live there. /etc/prosody/certs holds the generated
+    # self-signed certificate, /etc/prosody/conf.d holds the
+    # package override (client port 5222 only, no federation).
+    # Deleting the app data folder deletes all accounts,
+    # messages, credentials and the certificate.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/var/lib/prosody
+      - /Volume1/DockerAppData/__APP_ID__/certs:/etc/prosody/certs
+      - /Volume1/DockerAppData/__APP_ID__/conf.d:/etc/prosody/conf.d
+    # Single published port: host 19091 to container 5222, the
+    # XMPP client port. Server-to-server federation (5269) is
+    # disabled in the package override, and HTTP, BOSH,
+    # WebSocket and file sharing are not enabled, so no other
+    # port is published.
+    ports:
+      - "19091:5222"
+    # PROSODY_VIRTUAL_HOSTS is the XMPP domain this server
+    # answers for: set it to your own domain, a single domain
+    # only (your NAS host name or a domain you own). The
+    # default xmpp.local is a placeholder; clients address
+    # accounts as user@<your domain>. PROSODY_ADMIN_USER is
+    # the first account's local part (default admin). No
+    # secret is packaged here: the admin password is
+    # generated on first start (see the entrypoint script).
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - PROSODY_VIRTUAL_HOSTS=xmpp.local
+      - PROSODY_ADMIN_USER=admin
+    # First-start setup, then Prosody in the foreground. The
+    # admin password is generated once (32 random characters)
+    # and stored in
+    # /var/lib/prosody/.prosody-admin-credentials (mode 600)
+    # and reused after restarts; the admin account is
+    # (re-)registered from it, so deleting the account is
+    # repaired by a restart. The self-signed TLS certificate
+    # for the domain is generated once with prosodyctl cert
+    # generate. The conf.d override disables federation
+    # (s2s_ports = {}), pins the client port and puts the
+    # pidfile in the data folder so prosodyctl status can
+    # probe it. prosodyctl errors are ignored on purpose, as
+    # in the upstream entrypoint (an existing account or
+    # certificate is not an error).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        if [ ! -f /var/lib/prosody/.prosody-admin-credentials ]; then
+          tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32 > /var/lib/prosody/.prosody-admin-credentials
+          chmod 600 /var/lib/prosody/.prosody-admin-credentials
+        fi
+        mkdir -p /etc/prosody/conf.d
+        printf '%s\n' '-- Package override: client connections only on 5222; server-to-server federation (5269) is not published.' 's2s_ports = {}' 'c2s_ports = { 5222 }' 'pidfile = "/var/lib/prosody/prosody.pid"' > /etc/prosody/conf.d/override.cfg.lua
+        export PROSODY_ADMINS="$(printenv PROSODY_ADMIN_USER || true)@$(printenv PROSODY_VIRTUAL_HOSTS || true)"
+        if [ ! -f "/etc/prosody/certs/$(printenv PROSODY_VIRTUAL_HOSTS || true).crt" ]; then
+          prosodyctl cert generate "$(printenv PROSODY_VIRTUAL_HOSTS || true)" </dev/null || true
+        fi
+        prosodyctl register "$(printenv PROSODY_ADMIN_USER || true)" "$(printenv PROSODY_VIRTUAL_HOSTS || true)" "$(cat /var/lib/prosody/.prosody-admin-credentials)" || true
+        exec prosody -F
+    # Runs as the unprivileged user 1000:1000. Prosody
+    # refuses to run as root, and the image's data directory
+    # ownership is what decides the runtime user upstream;
+    # here the TOS installer owns the app data folder to uid
+    # 1000, so the server runs as 1000 from the start.
+    user: "1000:1000"
+    # Healthcheck: prosodyctl status exits 0 only while the
+    # server is running (it reads the pidfile in the data
+    # folder, exit 2 when stopped). start_period covers
+    # first-start certificate generation and admin
+    # registration.
+    healthcheck:
+      test: ["CMD", "prosodyctl", "status"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    # Third-party API disclosure: by default this server
+    # makes no outbound connections: federation is disabled,
+    # there is no telemetry and no update check. If the owner
+    # enables federation or components later, the server will
+    # contact the remote XMPP servers its users talk to.
+
+x-app-meta:
+  web:
+    port: 19091
+    protocol: http
